@@ -12,6 +12,7 @@ log = logging.getLogger(__name__)
 SECTIONS = [
     ("General", "ℹ️ General"),
     ("Account", "👤 Your account"),
+    ("SelfPing", "🔔 Mastery alerts"),
     ("Rates", "🧮 Tools"),
     ("Wiki", "📜 Wiki"),
     ("Feed", "📈 Progress"),

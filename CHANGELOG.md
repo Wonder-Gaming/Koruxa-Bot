@@ -2,6 +2,20 @@
 
 All notable changes to the Koruxa Discord Bot. Dates are UTC.
 
+## [1.13.0] - 2026-11-29
+
+### Added
+- **`/masteryping`** — get a DM when a mastery reaches level 500 (ready to ascend). By default it watches **all** of a character's masteries, so switching skill needs no change.
+  - Heads-up at level **499**, then the "ascend now" alert at **500**.
+  - **`live: True`** keeps a single DM updated in place with the mastery you're actively training — a progress bar, XP/hour, time left, and the expected finish time in your own timezone.
+  - **`channel:`** also @mentions you in a server channel when a mastery lands, for a reliable phone/watch push.
+  - The `action:` picker lists your masteries **quickest-to-500 first**, each with a time estimate.
+  - `stop: True` cancels; running it again replaces the watch.
+
+### Changed
+- Mastery-alert DMs (the 499/500 pings and notices) now delete themselves after 1 hour. The live progress DM is kept.
+- Polling is gentle on the API (about every 5 minutes) and automatically speeds up as a mastery nears 500.
+
 ## [1.12.0] - 2026-11-09
 
 ### Added

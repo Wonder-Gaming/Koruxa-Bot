@@ -25,6 +25,7 @@ discord.VoiceClient.warn_dave = False
 EXTENSIONS = [
     "bot.cogs.general",
     "bot.cogs.account",
+    "bot.cogs.selfping",
     "bot.cogs.setup",
     "bot.cogs.worldboss",
     "bot.cogs.highscores",
