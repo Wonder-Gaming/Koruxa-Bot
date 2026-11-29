@@ -33,7 +33,7 @@ from discord.ext import commands
 from .. import bossmath
 from ..fmt import compact, num, timestamp
 from .account import CHARACTER_HELP, character_autocomplete
-from ..mastery import MASTERY_GATES, duration_text, plan
+from ..mastery import MASTERY_GATES, MAX_MASTERY_LEVEL, duration_text, plan, threshold
 from ..skills import SKILL_SOURCE, skill_emoji, skill_label, skill_name
 
 if TYPE_CHECKING:
@@ -544,8 +544,9 @@ class Rates(commands.Cog):
         boosts = read_boosts(me)
         scenario = Scenario(wells, buffs, brew, extra_speed, 0)  # mastery XP/h depends on speed only
         rows = top_mastery_rows(data, boosts, scenario)
+        by_key, known = mastery_index(me)  # current mastery levels/XP, for the time-to-500
         if file:
-            text = top_mastery_text(linked.name, rows[:TOP_FILE], scenario)
+            text = top_mastery_text(linked.name, rows[:TOP_FILE], scenario, by_key, known)
             upload = discord.File(io.BytesIO(text.encode()), filename=f"top-mastery-{linked.name}.txt")
             await interaction.followup.send(
                 content=f"📘 Top {min(TOP_FILE, len(rows))} actions by mastery XP/h for **{linked.name}** "
@@ -553,7 +554,7 @@ class Rates(commands.Cog):
                 file=upload)
         else:
             await interaction.followup.send(
-                embed=top_mastery_embed(linked.name, rows, data.get("generated_at"), boosts, scenario))
+                embed=top_mastery_embed(linked.name, rows, data.get("generated_at"), boosts, scenario, by_key, known))
 
     @app_commands.command(name="gearcheck",
                           description="Tool slots where a higher-tier tool is available for your skill level")
@@ -698,18 +699,49 @@ def top_mastery_rows(data: dict[str, Any], boosts: Boosts, scenario: Scenario) \
     return rows
 
 
-def top_mastery_embed(name: str, rows: list, generated_at: Any, boosts: Boosts, scenario: Scenario) \
-        -> discord.Embed:
+def mastery_index(me: dict[str, Any]) -> tuple[dict[tuple, dict], dict[int, int]]:
+    """(by (skill, action) -> mastery row, shared XP thresholds) from /me private.mastery."""
+    rows = ((me.get("private") or {}).get("mastery") or {}).get("actions")
+    rows = rows if isinstance(rows, list) else []
+    by_key = {(m.get("skill"), m.get("action_key")): m for m in rows if isinstance(m, dict)}
+    known = {m["level"] + 1: m["xp_next_level"] for m in rows if isinstance(m, dict) and m.get("xp_next_level")}
+    return by_key, known
+
+
+def hours_to_500(a: dict, rate: float, by_key: dict[tuple, dict], known: dict[int, int]) -> float | None:
+    """Hours from the action's *current* mastery level to 500 at `rate` (mastery XP/h). None if unknown/maxed."""
+    if rate <= 0:
+        return None
+    row = by_key.get((a.get("skill"), a.get("action")))
+    level = row.get("level", 0) if row else 0
+    if level >= MAX_MASTERY_LEVEL:
+        return None
+    xp = row.get("xp", 0) if row else 0
+    return max(threshold(MAX_MASTERY_LEVEL, known) - xp, 0) / rate
+
+
+def to500_label(a: dict, rate: float, by_key: dict[tuple, dict], known: dict[int, int]) -> str:
+    row = by_key.get((a.get("skill"), a.get("action")))
+    level = row.get("level", 0) if row else 0
+    if level >= MAX_MASTERY_LEVEL:
+        return "✅ at 500"
+    h = hours_to_500(a, rate, by_key, known)
+    return f"🏁 {duration_text(h)} to 500 (Lv {level})" if h is not None else ""
+
+
+def top_mastery_embed(name: str, rows: list, generated_at: Any, boosts: Boosts, scenario: Scenario,
+                      by_key: dict[tuple, dict], known: dict[int, int]) -> discord.Embed:
     shown = rows[:TOP_EMBED]
     lines = [
         f"**{i}.** {skill_emoji(a.get('skill'))} **{a.get('label', a.get('action', '?'))}** · "
-        f"Lv {a.get('level_req', '?')} · ⏱ {duration / 1000:.1f}s · 📘 **{compact(rate)}**/h"
+        f"⏱ {duration / 1000:.1f}s · 📘 **{compact(rate)}**/h · {to500_label(a, rate, by_key, known)}"
         for i, (a, duration, rate) in enumerate(shown, 1)
     ]
     return discord.Embed(
         title=f"📘 Fastest to master · {name}",
         description=(scenario_line(boosts, scenario) + "\n"
                      + f"Unlocked actions by mastery XP per hour (speed only — XP boosts don't affect mastery). "
+                     f"The 🏁 time is from your *current* mastery level to 500 at that rate. "
                      f"Top {len(shown)} of {len(rows)} — add `file:True` for the top {TOP_FILE} as a text file.\n\n"
                      + ("\n".join(lines) or "No unlocked actions."))[:4096],
         colour=discord.Colour.orange(),
@@ -727,16 +759,22 @@ def _scenario_plain(scenario: Scenario) -> str:
     return ", ".join(parts)
 
 
-def top_mastery_text(name: str, rows: list, scenario: Scenario) -> str:
+def top_mastery_text(name: str, rows: list, scenario: Scenario,
+                     by_key: dict[tuple, dict], known: dict[int, int]) -> str:
     out = [f"Top {len(rows)} actions by mastery XP/hour — {name}",
-           f"Speed scenario: {_scenario_plain(scenario)}", "",
-           f"{'#':>3}  {'Skill':<12}  {'Action':<26}  {'Lv':>3}  {'Time':>6}  {'Mastery/h':>10}  {'XP/h':>9}",
-           "-" * 82]
+           f"Speed scenario: {_scenario_plain(scenario)}",
+           "'To 500' is from your current mastery level to 500 at that rate.", "",
+           f"{'#':>3}  {'Skill':<12}  {'Action':<26}  {'MLv':>3}  {'Time':>6}  {'Mastery/h':>10}  {'To 500':>9}",
+           "-" * 86]
     for i, (a, duration, rate) in enumerate(rows, 1):
+        row = by_key.get((a.get("skill"), a.get("action")))
+        mlevel = row.get("level", 0) if row else 0
+        h = hours_to_500(a, rate, by_key, known)
+        to500 = "at 500" if mlevel >= MAX_MASTERY_LEVEL else (duration_text(h) if h is not None else "—")
         out.append(f"{i:>3}  {skill_name(a.get('skill')):<12}  "
                    f"{str(a.get('label', a.get('action', '?')))[:26]:<26}  "
-                   f"{str(a.get('level_req', '?')):>3}  {duration / 1000:>5.1f}s  "
-                   f"{compact(rate):>10}  {compact(_per_hour(_num(a.get('xp_per_cycle')), duration)):>9}")
+                   f"{mlevel:>3}  {duration / 1000:>5.1f}s  "
+                   f"{compact(rate):>10}  {to500:>9}")
     return "\n".join(out)
 
 

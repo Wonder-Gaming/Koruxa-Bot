@@ -2,6 +2,15 @@
 
 All notable changes to the Koruxa Discord Bot. Dates are UTC.
 
+## [1.14.0] - 2026-11-30
+
+### Added
+- **`/topmastery`** now shows the **time to reach level 500 from your current mastery level** for each action (with that level), so you can see how close each one is to done — not just its XP/hour.
+
+### Changed
+- **`/masteryping`** re-runs now keep your existing settings (live tracker, mention channel) unless you change them. `live:` is three-way: `True` on, `False` off, blank = leave as-is. Re-running no longer re-sends the setup DM or orphans the live tracker.
+- Running `/masteryping` now clears the bot's earlier DMs to you (old trackers and alerts), keeping only the current live tracker.
+
 ## [1.13.0] - 2026-11-29
 
 ### Added

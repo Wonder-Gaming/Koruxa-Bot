@@ -29,6 +29,7 @@ or stop training. The DM fires off the real level, not the estimate.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import datetime, timezone
@@ -226,7 +227,7 @@ class SelfPing(commands.Cog):
         action="Only watch this one mastery (leave empty to watch all of them)",
         character="Which of your linked characters (default: your first)",
         channel="Also @mention you in this channel when a mastery lands (for a phone/watch push)",
-        live="Keep a live DM updated with time-left for the mastery you're actively training",
+        live="Live DM with time-left for the mastery you're training (True on / False off; leave blank to keep as-is)",
         stop="Stop watching this character",
     )
     @app_commands.autocomplete(action=_action_ac, character=_char_ac)
@@ -236,7 +237,7 @@ class SelfPing(commands.Cog):
         action: str | None = None,
         character: str | None = None,
         channel: discord.TextChannel | None = None,
-        live: bool = False,
+        live: bool | None = None,
         stop: bool = False,
     ) -> None:
         account: Account | None = self.bot.get_cog("Account")  # type: ignore[assignment]
@@ -272,10 +273,33 @@ class SelfPing(commands.Cog):
             return
 
         channel_note = self._channel_note(interaction, channel)
+        prev = (await self._all()).get(str(interaction.user.id), {}).get(str(character_id))
         if action:
-            await self._watch_single(interaction, account, linked, rows, action, channel, channel_note, live)
+            await self._watch_single(interaction, account, linked, rows, action, channel, channel_note, live, prev)
         else:
-            await self._watch_all(interaction, account, linked, rows, channel, channel_note, live)
+            await self._watch_all(interaction, account, linked, rows, channel, channel_note, live, prev)
+
+    async def _apply_settings(self, discord_id: int, linked, watch: dict, rows: list[dict],
+                              channel: discord.TextChannel | None, live: bool | None, prev: dict | None) -> str:
+        """Carry channel/live settings onto a (re)built watch, preserving the previous watch's unless the
+        user changed them. live: True=on, False=off, None=keep as-is. Returns a confirmation-note suffix."""
+        # Channel @mention: a new channel overrides; otherwise keep whatever was set before.
+        watch["channel_id"] = channel.id if channel else (prev or {}).get("channel_id")
+
+        want_live = (prev or {}).get("live", False) if live is None else live
+        if want_live and prev and prev.get("live") and prev.get("live_msg_id"):
+            for k in ("live", "live_msg_id", "live_xp", "live_ts", "live_key", "live_label"):
+                if k in prev:
+                    watch[k] = prev[k]
+            watch["live"] = True
+            return "\nLive progress DM is still on."
+        if want_live:
+            return await self._start_live(discord_id, linked, watch, rows)
+        if prev and prev.get("live") and prev.get("live_msg_id"):
+            await self._edit_live(discord_id, prev["live_msg_id"],
+                                  f"⏹ Live mastery tracking for **{linked.name}** turned off.")
+            return "\nLive progress DM turned off."
+        return ""
 
     def _channel_note(self, interaction: discord.Interaction, channel: discord.TextChannel | None) -> str:
         """Confirmation suffix about channel @mentions, warning if the bot can't post there."""
@@ -288,7 +312,9 @@ class SelfPing(commands.Cog):
         return f"\nI'll also **@mention you in {channel.mention}** when it lands, so you get a push notification."
 
     async def _watch_all(self, interaction, account: Account, linked, rows: list[dict],
-                         channel: discord.TextChannel | None, channel_note: str, live: bool) -> None:
+                         channel: discord.TextChannel | None, channel_note: str, live: bool | None,
+                         prev: dict | None) -> None:
+        existing = prev is not None
         now = datetime.now(timezone.utc)
         target = MAX_MASTERY_LEVEL
         already = [f"{m['skill']}:{m['action_key']}" for m in rows if m.get("level", 0) >= target]
@@ -298,10 +324,8 @@ class SelfPing(commands.Cog):
             "target": target,
             "started_at": now.isoformat(timespec="seconds"),
             "announced": already,
-            "channel_id": channel.id if channel else None,
         }
-        live_note = await self._start_live(interaction.user.id, linked, watch, rows) if live else ""
-        channel_note += live_note
+        channel_note += await self._apply_settings(interaction.user.id, linked, watch, rows, channel, live, prev)
         await self._set_watch(interaction.user.id, linked.link.character_id, watch)
 
         # Preview the few closest, with ETAs, from /me/actions (served from cache when fresh).
@@ -316,11 +340,17 @@ class SelfPing(commands.Cog):
             when = f" · ~{duration_text(eta)} left" if eta else ""
             lines.append(f"{skill_emoji(skill)} **{label}** — Lv {m['level']}{when}")
 
-        dm_ok = await self._dm(interaction.user,
-                               f"🔔 Watching **all** of **{linked.name}**'s masteries. "
-                               f"I'll DM you whenever any of them reaches {target}.")
-        note = "" if dm_ok else ("\n\n⚠️ I couldn't DM you — your DMs look closed. Enable direct messages from "
-                                 "server members (Privacy Settings) or the ping won't reach you.")
+        confirm_id = None
+        if existing:  # already watching this character — don't re-send the setup DM
+            note = ""
+        else:
+            confirm_id = await self._dm(interaction.user,
+                                        f"🔔 Watching **all** of **{linked.name}**'s masteries. "
+                                        f"I'll DM you whenever any of them reaches {target}.")
+            note = "" if confirm_id else ("\n\n⚠️ I couldn't DM you — your DMs look closed. Enable direct messages "
+                                          "from server members (Privacy Settings) or the ping won't reach you.")
+        # Clear the bot's earlier DMs (old trackers/alerts) so only the current ones show.
+        await self._purge_dms(interaction.user.id, {watch.get("live_msg_id"), confirm_id} - {None})
         closest = ("\n\n**Closest to 500 right now:**\n" + "\n".join(lines)) if lines else ""
         maxed = len(already)
         maxed_note = f" ({maxed} already at {target} — those won't re-ping unless you ascend and re-grind them)" if maxed else ""
@@ -331,7 +361,9 @@ class SelfPing(commands.Cog):
         )
 
     async def _watch_single(self, interaction, account: Account, linked, rows: list[dict], action: str,
-                            channel: discord.TextChannel | None, channel_note: str, live: bool) -> None:
+                            channel: discord.TextChannel | None, channel_note: str, live: bool | None,
+                            prev: dict | None) -> None:
+        existing = prev is not None
         if ":" not in action:
             await interaction.followup.send("Pick a mastery from the list the `action` option offers.")
             return
@@ -364,10 +396,8 @@ class SelfPing(commands.Cog):
             "target": MAX_MASTERY_LEVEL,
             "last_level": level,
             "started_at": now.isoformat(timespec="seconds"),
-            "channel_id": channel.id if channel else None,
         }
-        live_note = await self._start_live(interaction.user.id, linked, watch, rows) if live else ""
-        channel_note += live_note
+        channel_note += await self._apply_settings(interaction.user.id, linked, watch, rows, channel, live, prev)
         await self._set_watch(interaction.user.id, linked.link.character_id, watch)
         eta = eta_hours(rows, skill, act, row_meta)
         when = ""
@@ -375,11 +405,16 @@ class SelfPing(commands.Cog):
             landing = now.timestamp() + eta * 3600
             when = (f"\nAt the current rate that's about **{duration_text(eta)}** "
                     f"(<t:{int(landing)}:R>). I poll every ~5 min, speeding up near the end, and warn you at 499 too.")
-        dm_ok = await self._dm(interaction.user,
-                               f"🔔 Watching {skill_emoji(skill)} **{label}** on **{linked.name}** "
-                               f"(Lv {level}). I'll DM you here when it reaches {MAX_MASTERY_LEVEL}.")
-        note = "" if dm_ok else ("\n\n⚠️ I couldn't DM you — your DMs look closed. Enable direct messages from "
-                                 "server members (Privacy Settings) or the ping won't reach you.")
+        confirm_id = None
+        if existing:  # already watching this character — don't re-send the setup DM
+            note = ""
+        else:
+            confirm_id = await self._dm(interaction.user,
+                                        f"🔔 Watching {skill_emoji(skill)} **{label}** on **{linked.name}** "
+                                        f"(Lv {level}). I'll DM you here when it reaches {MAX_MASTERY_LEVEL}.")
+            note = "" if confirm_id else ("\n\n⚠️ I couldn't DM you — your DMs look closed. Enable direct messages "
+                                          "from server members (Privacy Settings) or the ping won't reach you.")
+        await self._purge_dms(interaction.user.id, {watch.get("live_msg_id"), confirm_id} - {None})
         await interaction.followup.send(
             f"🔔 Now watching only {skill_emoji(skill)} **{label}** on **{linked.name}** — currently level **{level}**.\n"
             f"I'll DM you when it hits **{MAX_MASTERY_LEVEL}** (ready to ascend).{when}{channel_note}{note}"
@@ -387,16 +422,17 @@ class SelfPing(commands.Cog):
 
     # ---------- DM ----------
 
-    async def _dm(self, user: discord.abc.User | discord.Member, content: str) -> bool:
-        """Send a one-off DM (alert/notice) that self-deletes after DM_TTL. The live tracker DM does NOT
-        go through here — it's sent/edited by _edit_live and is kept."""
+    async def _dm(self, user: discord.abc.User | discord.Member, content: str) -> int | None:
+        """Send a one-off DM (alert/notice) that self-deletes after DM_TTL. Returns the message id (truthy)
+        or None if it couldn't send. The live tracker DM does NOT go through here — it's sent/edited by
+        _edit_live and is kept."""
         try:
             msg = await user.send(content)
             await self._register_dm_gc(user.id, msg.id)
-            return True
+            return msg.id
         except (discord.Forbidden, discord.HTTPException) as e:
             log.info("Couldn't DM user %s: %s", getattr(user, "id", "?"), e)
-            return False
+            return None
 
     async def _register_dm_gc(self, user_id: int, msg_id: int) -> None:
         entries = await self.bot.db.get_state(GC_KEY) or []
@@ -416,6 +452,32 @@ class SelfPing(commands.Cog):
             await self._delete_dm(e["user_id"], e["msg_id"])
         keep = [e for e in entries if e.get("delete_at", 0) > now]
         await self.bot.db.set_state(GC_KEY, keep)
+
+    async def _purge_dms(self, user_id: int, keep_ids: set[int]) -> int:
+        """Delete the bot's previous DMs to this user (so re-running doesn't leave old trackers/alerts),
+        keeping only keep_ids (the current tracker and this run's confirmation). Returns how many removed."""
+        user = self.bot.get_user(user_id) or await self._fetch_user(user_id)
+        me = self.bot.user
+        if user is None or me is None:
+            return 0
+        try:
+            dm = user.dm_channel or await user.create_dm()
+        except discord.HTTPException:
+            return 0
+        removed = 0
+        try:
+            async for msg in dm.history(limit=200):
+                if msg.author.id != me.id or msg.id in keep_ids:
+                    continue
+                try:
+                    await msg.delete()
+                    removed += 1
+                    await asyncio.sleep(0.3)  # gentle on the rate limit
+                except discord.HTTPException:
+                    pass
+        except discord.HTTPException as e:
+            log.info("masteryping couldn't read DM history for user %s: %s", user_id, e)
+        return removed
 
     async def _delete_dm(self, user_id: int, msg_id: int) -> None:
         user = self.bot.get_user(user_id) or await self._fetch_user(user_id)
