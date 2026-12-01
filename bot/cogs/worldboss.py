@@ -21,7 +21,7 @@ import hashlib
 import io
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 import discord
@@ -189,6 +189,15 @@ def current_phase(event: dict[str, Any]) -> int | None:
     return max(nums) if nums else None
 
 
+def all_phases_cleared(event: dict[str, Any]) -> bool:
+    """Every phase at 100% — the boss is fully defeated (the event then stays open a
+    few days for reward claims before it formally ends)."""
+    if not has_phases(event):
+        return _pctval(event.get("total_progress_pct")) >= 100
+    phases = [p for p in event["phases"] if isinstance(p, dict)]
+    return bool(phases) and all(_pctval(p.get("progress_pct")) >= 100 for p in phases)
+
+
 def phase_detail(event: dict[str, Any], number: int | None) -> tuple[str | None, str | None]:
     """(phase name, boss name) for a phase number."""
     for p in event.get("phases") or []:
@@ -222,7 +231,10 @@ def event_subtitle(event: dict[str, Any], stage: str, now: datetime) -> str:
         return f"Starts in {_rel(secs)}"
     if stage == "running":
         end = timestamp(_first(event, END_KEYS))
-        return f"Live · ends in {_rel((end - now).total_seconds())}" if end else "Live now"
+        tail = f" · ends in {_rel((end - now).total_seconds())}" if end else ""
+        if all_phases_cleared(event):
+            return f"🏆 Boss defeated · claim phase rewards{tail}"
+        return f"Live{tail}" if end else "Live now"
     return "Event over — claim phase rewards within 14 days"
 
 
@@ -297,28 +309,37 @@ class WorldBoss(commands.Cog):
         # One status card for the whole event, edited in place (it pops when the card first appears and then
         # transitions upcoming -> live -> ended on the same message). Phase changes etc. are separate role
         # pings that clear themselves, like the clan boss attack pings.
-        if stage in ("upcoming", "running"):
+        cleared = stage == "running" and all_phases_cleared(event)
+
+        # Live status card while the fight is on; once the boss is dead the card is removed below.
+        if stage == "upcoming" or (stage == "running" and not cleared):
             await self._post_status(event, subtitle, generated_at)
 
-        if stage == "running":
+        if stage == "running" and not cleared:
+            state["defeated"] = False
             old_phase = state.get("phase")
             if state.get("stage") in (None, "upcoming"):
                 state["reset_date"] = today
                 await self._ping(state, "🌀 **A World Boss event has started!** Go spend your strikes.")
             elif isinstance(phase, int) and isinstance(old_phase, int) and phase > old_phase:
-                cleared, _ = phase_detail(event, old_phase)
+                cleared_name, _ = phase_detail(event, old_phase)
                 name, boss = phase_detail(event, phase)
                 msg = "🌀 **World Boss phase down!**"
-                msg += f" **{cleared}** has fallen —" if cleared else ""
+                msg += f" **{cleared_name}** has fallen —" if cleared_name else ""
                 msg += f" phase {phase}" + (f" **{name}**" if name else "") + " is now open."
                 msg += f" Boss: **{boss}**." if boss else ""
                 await self._ping(state, msg)
             if state.get("reset_date") != today:
                 state["reset_date"] = today
                 await self._ping(state, "🗡️ **Daily strikes have reset.** Your 3 free World Boss strikes are ready.")
+        elif cleared and not state.get("defeated"):
+            # Boss dead: remove the card + any pings, post ONE self-deleting pinged announcement.
+            state["defeated"] = True
+            await self._post_dead(state)
         elif stage == "ended" and state.get("stage") in ("upcoming", "running"):
             await self._ended(state, event, subtitle, generated_at)
 
+        await self._expire_dead(state)
         state["stage"], state["phase"] = stage, phase
         await self.bot.db.set_state(STATE_KEY, state)
 
@@ -343,6 +364,49 @@ class WorldBoss(commands.Cog):
                     pass
         state["pings"] = {}
 
+    async def _post_dead(self, state: dict[str, Any]) -> None:
+        """Boss fully defeated: delete the live card + pings, post ONE pinged
+        'collect your rewards' message, and schedule it to self-delete after a day."""
+        await self._clear_pings(state)
+        for cfg in await self.bot.db.feature_targets(FEATURE):
+            channel = self.bot.get_channel(cfg.channel_id)
+            if cfg.status_message_id and isinstance(channel, discord.TextChannel):
+                try:
+                    await channel.get_partial_message(cfg.status_message_id).delete()
+                except discord.HTTPException:
+                    pass
+        await reset_status(self.bot, FEATURE)
+        self._last_status = None
+        sent = await post_alert(
+            self.bot, FEATURE, ping=True,
+            content="🏆 **World Boss is dead!** Collect all your rewards on the World Boss page.")
+        state["dead"] = {
+            "delete_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            "posts": {str(guild_id): message.id for guild_id, message in sent.items()},
+        }
+
+    async def _expire_dead(self, state: dict[str, Any]) -> None:
+        """Delete the self-deleting 'collect rewards' message once its day is up."""
+        dead = state.get("dead")
+        if not dead:
+            return
+        try:
+            due = datetime.fromisoformat(dead["delete_at"]) <= datetime.now(timezone.utc)
+        except (ValueError, KeyError, TypeError):
+            due = True
+        if not due:
+            return
+        posts = dead.get("posts") or {}
+        for cfg in await self.bot.db.feature_targets(FEATURE):
+            mid = posts.get(str(cfg.guild_id))
+            channel = self.bot.get_channel(cfg.channel_id)
+            if mid and isinstance(channel, discord.TextChannel):
+                try:
+                    await channel.get_partial_message(mid).delete()
+                except discord.HTTPException:
+                    pass
+        state.pop("dead", None)
+
     async def _post_status(self, event: dict[str, Any], subtitle: str, generated_at: Any) -> None:
         if has_phases(event):
             sig = status_signature(event, subtitle)
@@ -362,6 +426,13 @@ class WorldBoss(commands.Cog):
                      subtitle: str | None = None, generated_at: Any = None) -> None:
         log.info("World boss event %s ended", state.get("event_key"))
         await self._clear_pings(state)
+        if state.get("defeated"):
+            # Already announced the kill and removed the card; just clear the self-deleting message.
+            if state.get("dead"):
+                state["dead"]["delete_at"] = datetime.now(timezone.utc).isoformat()
+                await self._expire_dead(state)
+            self._last_status = None
+            return
         if event and has_phases(event):
             # Leave the final card in place, flipped to its "ended" subtitle; it stays until the next event.
             card = await asyncio.to_thread(render_worldboss, event,
