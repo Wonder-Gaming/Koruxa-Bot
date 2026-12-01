@@ -2,6 +2,15 @@
 
 All notable changes to the Koruxa Discord Bot. Dates are UTC.
 
+## [1.15.0] - 2026-12-01
+
+### Added
+- **Per-character stock targets** — `/stock-set` now takes an optional `characters:` count. The target is then treated as a *per-character* amount and multiplied (e.g. `target:6148 characters:10` keeps 6,148 × 10 = 61,480 stocked). The board shows the breakdown.
+- **`/stock-members`** — set how many characters per-character targets scale for. Targets set without an explicit `characters:` follow this count and rescale automatically when you change it.
+
+### Changed
+- **World Boss** — when every phase is cleared, the live status card is replaced by a single "boss defeated — collect your rewards" announcement that clears itself after a day.
+
 ## [1.14.0] - 2026-11-30
 
 ### Added

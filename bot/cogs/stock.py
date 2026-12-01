@@ -20,6 +20,7 @@ log = logging.getLogger(__name__)
 
 BANK_LIMIT = 2000  # share the cached clan-bank response with potions/loans
 STATE_KEY = "stock_targets"
+MEMBERS_KEY = "stock_members"  # {guild: count} — default character count for per-character targets
 BOARD_KEY = "stock_board"  # {guild: {channel_id, message_id?, posts: {target_key: {thread_id, message_id}}}}
 
 
@@ -34,7 +35,8 @@ def _status_colour(emoji: str) -> discord.Colour:
 def stock_title(r) -> str:
     emoji, label = r.status
     capped = min(100.0, max(0.0, r.percent))
-    return f"{emoji} {r.name} — {_n(r.current)}/{_n(r.target)} ({capped:.0f}%) · {label}"[:100]
+    tgt = f"{_n(r.target)} ({r.breakdown})" if r.breakdown else _n(r.target)
+    return f"{emoji} {r.name} — {_n(r.current)}/{tgt} ({capped:.0f}%) · {label}"[:100]
 
 
 def item_movements(log: list[dict], item_key: str, name: str, limit: int = 10):
@@ -65,6 +67,8 @@ def item_embed(r, clan_name: str, donors=None, takers=None) -> discord.Embed:
     emoji, label = r.status
     capped = min(100.0, max(0.0, r.percent))
     lines = [f"**{_n(r.current)} / {_n(r.target)}** ({capped:.0f}%) — {label}"]
+    if r.breakdown:
+        lines.append(f"Target = **{r.breakdown}** per character")
     if r.needed > 0:
         lines.append(f"Need **{_n(r.needed)} more**")
     elif r.over > 0:
@@ -83,7 +87,8 @@ def item_embed(r, clan_name: str, donors=None, takers=None) -> discord.Embed:
 def _row_field(r) -> dict:
     """Matches the reference bot's stockRowField."""
     capped = min(100.0, max(0.0, r.percent))
-    details = [f"**{_n(r.current)} / {_n(r.target)}** ({capped:.1f}%)"]
+    tgt = f"{_n(r.target)} ({r.breakdown})" if r.breakdown else _n(r.target)
+    details = [f"**{_n(r.current)} / {tgt}** ({capped:.1f}%)"]
     if r.needed > 0:
         details.append(f"Need **{_n(r.needed)} more**")
     elif r.over > 0:
@@ -237,6 +242,16 @@ class Stock(commands.Cog):
         state[str(guild_id)] = targets
         await self.bot.db.set_state(STATE_KEY, state)
 
+    async def _members(self, guild_id: int | None) -> int:
+        """The guild's default character count for per-character targets (≥1)."""
+        count = int((await self.bot.db.get_state(MEMBERS_KEY) or {}).get(str(guild_id), 0))
+        return max(1, count)
+
+    async def _set_members(self, guild_id: int | None, count: int) -> None:
+        state = await self.bot.db.get_state(MEMBERS_KEY) or {}
+        state[str(guild_id)] = int(count)
+        await self.bot.db.set_state(MEMBERS_KEY, state)
+
     @staticmethod
     def _is_admin(interaction: discord.Interaction) -> bool:
         return interaction.guild is not None and interaction.user.guild_permissions.manage_guild
@@ -269,10 +284,15 @@ class Stock(commands.Cog):
         await interaction.followup.send(embed=build_stock_embed(rows, clan))
 
     @app_commands.command(name="stock-set", description="Set a clan bank stock target (admins)")
-    @app_commands.describe(item="Bank item name", target="Quantity to keep stocked")
+    @app_commands.describe(
+        item="Bank item name",
+        target="Quantity to keep stocked (per character when 'characters' is set)",
+        characters="Multiply the target by this many characters (default: /stock-members count, else 1)",
+    )
     @app_commands.autocomplete(item=_bank_item_ac)
     async def stock_set(self, interaction: discord.Interaction, item: str,
-                        target: app_commands.Range[int, 1, 2_000_000_000]) -> None:
+                        target: app_commands.Range[int, 1, 2_000_000_000],
+                        characters: app_commands.Range[int, 1, 100_000] | None = None) -> None:
         if not await access.can_use(self.bot, interaction, "bank"):
             await access.deny(interaction, "bank")
             return
@@ -288,13 +308,52 @@ class Stock(commands.Cog):
         else:
             item_key, name = "", item.strip()  # not in the bank right now; track by name
 
+        # characters omitted → follow the guild-wide count from /stock-members (so it
+        # rescales when that changes); given explicitly → fixed for this item.
+        follow = characters is None
+        count = await self._members(interaction.guild_id) if follow else int(characters)
+        per = int(target)
+        effective = per * count
+
         targets = [t for t in await self._targets(interaction.guild_id)
                    if not ((item_key and _norm(t.get("item_key")) == _norm(item_key))
                            or (not item_key and _norm(t.get("name")) == _norm(name)))]
-        targets.append({"item_key": item_key, "name": name, "target": int(target)})
+        targets.append({"item_key": item_key, "name": name, "target": effective,
+                        "per_character": per, "characters": count, "follow_members": follow})
         await self._save_targets(interaction.guild_id, targets)
         await self._refresh_board(interaction.guild_id)
-        await interaction.followup.send(f"📦 Target set: **{name}** → keep **{_n(target)}** stocked.", ephemeral=True)
+        if count > 1:
+            suffix = " (follows /stock-members)" if follow else ""
+            detail = f"**{_n(per)} × {_n(count)} = {_n(effective)}**{suffix}"
+        else:
+            detail = f"**{_n(effective)}**"
+        await interaction.followup.send(f"📦 Target set: **{name}** → keep {detail} stocked.", ephemeral=True)
+
+    @app_commands.command(name="stock-members",
+                          description="Set how many characters per-character stock targets scale for (admins)")
+    @app_commands.describe(count="Number of characters/people to multiply per-character targets by")
+    async def stock_members(self, interaction: discord.Interaction,
+                            count: app_commands.Range[int, 1, 100_000]) -> None:
+        if not await access.can_use(self.bot, interaction, "bank"):
+            await access.deny(interaction, "bank")
+            return
+        await interaction.response.defer(ephemeral=True)
+        await self._set_members(interaction.guild_id, int(count))
+        targets = await self._targets(interaction.guild_id)
+        rescaled = 0
+        for t in targets:
+            if t.get("follow_members"):
+                per = int(t.get("per_character") or t.get("target") or 1)
+                t["per_character"] = per
+                t["characters"] = int(count)
+                t["target"] = per * int(count)
+                rescaled += 1
+        if rescaled:
+            await self._save_targets(interaction.guild_id, targets)
+        await self._refresh_board(interaction.guild_id)
+        note = f" Rescaled **{rescaled}** per-character target(s)." if rescaled else ""
+        await interaction.followup.send(
+            f"👥 Stock targets now scale for **{_n(count)}** character(s).{note}", ephemeral=True)
 
     @app_commands.command(name="stock-remove", description="Remove a clan bank stock target (admins)")
     @app_commands.describe(item="Target to remove")

@@ -257,7 +257,8 @@ Linked characters in the clan appear on the highscores at the next refresh (ever
 | Command | What it does |
 |---|---|
 | `/stock` | Stock-target board — each tracked item's current bank amount vs its target (🔴 critical / 🟡 low / 🟢 stocked) |
-| `/stock-set <item> <target>` *(admin)* | Set a target quantity to keep stocked for a bank item |
+| `/stock-set <item> <target> [characters]` *(admin)* | Set a target to keep stocked for a bank item. With `characters`, `target` is treated as a per-character amount and multiplied (e.g. `target:6148 characters:10` → 61,480). Omit `characters` to follow the clan-wide count from `/stock-members` |
+| `/stock-members <count>` *(admin)* | Set how many characters per-character targets scale for; rescales existing per-character targets |
 | `/stock-remove <item>` *(admin)* | Remove a stock target |
 
 For a **live board**, `/setchannel stock #channel`. In a Forum channel you get one self-updating post per item (title shows the live count/percent/status, plus recent donors and takers); in a text channel, one combined board. Refreshes every ~10 minutes and whenever a target changes.

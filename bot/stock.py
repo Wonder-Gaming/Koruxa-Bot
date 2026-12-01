@@ -26,6 +26,15 @@ class StockRow:
     name: str
     current: int
     target: int
+    per_character: int = 0
+    characters: int = 1
+
+    @property
+    def breakdown(self) -> str:
+        """e.g. '6,148 × 10' when the target is a per-character amount, else ''."""
+        if self.characters > 1 and self.per_character > 0:
+            return f"{self.per_character:,} × {self.characters:,}"
+        return ""
 
     @property
     def ratio(self) -> float:
@@ -80,10 +89,13 @@ def resolve_item(bank_items: list[dict[str, Any]], query: str) -> tuple[dict[str
 
 
 def build_rows_from_targets(targets: list[dict[str, Any]], bank_items: list[dict[str, Any]]) -> list[StockRow]:
-    """targets: [{item_key, name, target}]. Current quantities come from the bank."""
+    """targets: [{item_key, name, target, per_character?, characters?}]. Current
+    quantities come from the bank."""
     rows = [StockRow(t.get("name") or t.get("item_key") or "?",
                      current_quantity(bank_items, t.get("item_key", ""), t.get("name", "")),
-                     int(t.get("target") or 1)) for t in targets]
+                     int(t.get("target") or 1),
+                     int(t.get("per_character") or 0),
+                     int(t.get("characters") or 1)) for t in targets]
     return sorted(rows, key=lambda r: (_RANK[r.status[0]], r.percent))
 
 
