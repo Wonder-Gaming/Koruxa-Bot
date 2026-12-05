@@ -68,7 +68,7 @@ def item_embed(r, clan_name: str, donors=None, takers=None) -> discord.Embed:
     capped = min(100.0, max(0.0, r.percent))
     lines = [f"**{_n(r.current)} / {_n(r.target)}** ({capped:.0f}%) — {label}"]
     if r.breakdown:
-        lines.append(f"Target = **{r.breakdown}** per character")
+        lines.append(f"Target = **{r.breakdown}**")
     if r.needed > 0:
         lines.append(f"Need **{_n(r.needed)} more**")
     elif r.over > 0:

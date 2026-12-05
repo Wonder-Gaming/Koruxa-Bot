@@ -31,9 +31,9 @@ class StockRow:
 
     @property
     def breakdown(self) -> str:
-        """e.g. '6,148 × 10' when the target is a per-character amount, else ''."""
+        """e.g. '6,148 items × 10 characters' when the target is a per-character amount, else ''."""
         if self.characters > 1 and self.per_character > 0:
-            return f"{self.per_character:,} × {self.characters:,}"
+            return f"{self.per_character:,} items × {self.characters:,} characters"
         return ""
 
     @property
