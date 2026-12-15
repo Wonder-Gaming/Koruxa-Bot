@@ -30,7 +30,7 @@ def _c(value: int) -> str:
     return ("−" + s) if neg else s
 
 
-def render_contrib_card(summary, clan_name: str) -> bytes:
+def render_contrib_card(summary, clan_name: str, price_label: str = "wiki market prices") -> bytes:
     members = summary.members[:9]
     img, d = _card(BLUE)
     shown = f"top {len(members)} of {len(summary.members)}" if len(summary.members) > len(members) else f"{len(members)} players"
@@ -53,7 +53,7 @@ def render_contrib_card(summary, clan_name: str) -> bytes:
         value = f"{'−' if taker else '+'}{_c(abs(m.net))}"
         d.text((W - PAD - 30, mid), value, font=_font(32, "Bold"), fill=RED if taker else GREEN, anchor="rm")
 
-    _footer(d, "Net = value deposited − withdrawn, at wiki market prices, grouped per player.")
+    _footer(d, f"Net = value deposited − withdrawn, at {price_label}, grouped per player.")
     buf = io.BytesIO()
     img.convert("RGB").save(buf, "PNG")
     return buf.getvalue()

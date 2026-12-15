@@ -1,9 +1,10 @@
 """Clan bank contribution board, from the bank log.
 
 Per player (grouped across their linked characters, like potions/loans): value
-deposited vs withdrawn, netted. Items are valued at the current wiki market price
-when cached, else the bank log's unit value — so contributions reflect real worth.
-Pure logic (no Discord); a demo generator covers the no-clan case.
+deposited vs withdrawn, netted. Items are valued at a wiki price (market or NPC
+sell, caller's choice) when cached, else the bank log's unit value — so
+contributions reflect real worth. Pure logic (no Discord); a demo generator
+covers the no-clan case.
 """
 
 from __future__ import annotations

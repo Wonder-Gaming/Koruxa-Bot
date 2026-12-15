@@ -1,7 +1,9 @@
 """Experimental: clan bank contribution board. Registers ONLY in DEMO_GUILD_ID.
 
-Values each player's deposits/withdrawals at current wiki market prices (from the
-wiki_items cache) where available, else the bank log's own unit value.
+Values each player's deposits/withdrawals at current wiki prices (from the
+wiki_items cache) where available, else the bank log's own unit value. Pricing
+defaults to player market price; a `pricing` option switches to NPC sell price
+for ironman clans, which never touch the market.
 """
 
 from __future__ import annotations
@@ -31,8 +33,12 @@ class Contributions(commands.Cog):
         cog = self.bot.get_cog("Clan")
         return cog.tracker_for(guild_id) if cog else None  # type: ignore[attr-defined]
 
-    async def _price_map(self, item_keys: set[str]) -> dict[str, int]:
-        """Market unit price per item_key from the wiki cache (if a crawl has run)."""
+    async def _price_map(self, item_keys: set[str], field: str = "market_price") -> dict[str, int]:
+        """Unit price per item_key from the wiki cache (if a crawl has run).
+
+        field is "market_price" (player market) or "npc_sell" (NPC sell price,
+        for ironman clans that never touch the market).
+        """
         if not item_keys:
             return {}
         prices: dict[str, int] = {}
@@ -42,7 +48,7 @@ class Contributions(commands.Cog):
                 f"SELECT item_key, data_json FROM wiki_items WHERE item_key IN ({placeholders})",
                 tuple(item_keys)) as cur:
                 for key, data_json in await cur.fetchall():
-                    price = (json.loads(data_json) or {}).get("market_price")
+                    price = (json.loads(data_json) or {}).get(field)
                     if isinstance(price, int) and price > 0:
                         prices[key] = price
         except Exception as e:  # wiki_items table may not exist yet
@@ -55,22 +61,30 @@ class Contributions(commands.Cog):
                 {ln.character_id: ln.username for ln in links if ln.username})
 
     @app_commands.command(name="contributions", description="Clan bank contribution board — who funds the clan")
-    async def contributions(self, interaction: discord.Interaction) -> None:
+    @app_commands.describe(pricing="Value items at player market price, or NPC sell price (for ironman clans)")
+    @app_commands.choices(pricing=[
+        app_commands.Choice(name="Market price", value="market_price"),
+        app_commands.Choice(name="NPC sell price", value="npc_sell"),
+    ])
+    async def contributions(self, interaction: discord.Interaction,
+                             pricing: app_commands.Choice[str] | None = None) -> None:
         await interaction.response.defer()
         clan = self.bot.clan_tag(interaction.guild_id) or "Your clan"  # type: ignore[attr-defined]
+        price_field = pricing.value if pricing else "market_price"
+        price_label = "NPC sell prices" if price_field == "npc_sell" else "wiki market prices"
         tracker = self._tracker(interaction.guild_id)
         if tracker is None:
             summary = demo_contributions()
-            png = await asyncio.to_thread(render_contrib_card, summary, f"{clan} (demo)")
+            png = await asyncio.to_thread(render_contrib_card, summary, f"{clan} (demo)", price_label)
             await interaction.followup.send(file=discord.File(io.BytesIO(png), filename="contributions.png"))
             return
         data = await tracker.fetch("clan-bank", {"limit": BANK_LIMIT})
         log_rows = (data or {}).get("log") or []
         keys = {str(e.get("item_key", "")) for e in log_rows if e.get("item_key")}
-        price_map = await self._price_map(keys)
+        price_map = await self._price_map(keys, price_field)
         char_owner, char_name = await self._owner_maps()
         summary = summarize_contributions(log_rows, price_map, char_owner, char_name)
-        png = await asyncio.to_thread(render_contrib_card, summary, clan)
+        png = await asyncio.to_thread(render_contrib_card, summary, clan, price_label)
         await interaction.followup.send(file=discord.File(io.BytesIO(png), filename="contributions.png"))
 
 
