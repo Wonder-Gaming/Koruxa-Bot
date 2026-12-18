@@ -23,6 +23,7 @@ SECTIONS = [
     ("Potions", "🧪 Potion usage"),
     ("SkillFocus", "🎯 Skill focus"),
     ("WorldBoss", "🌀 World Boss"),
+    ("NodeWatch", "⚡ Node watch"),
     ("Access", "🔐 Access control (admins)"),
     ("Setup", "🛠️ Server setup (admins)"),
 ]

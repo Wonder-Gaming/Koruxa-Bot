@@ -41,15 +41,21 @@ EXTENSIONS = [
     "bot.cogs.skillfocus",
     "bot.cogs.access",
     "bot.cogs.guides",
+    "bot.cogs.nodewatch",
 ]
 
 
 class KoruxaBot(commands.Bot):
     def __init__(self, config: Config):
-        # Slash commands only: no message content or member intents needed.
+        # Slash commands need no privileged intents, but NodeWatch reads plain
+        # messages in a watched channel to filter node-event pings, which needs
+        # the privileged Message Content intent enabled for this bot in the
+        # Discord Developer Portal (Bot tab) as well as here.
+        intents = discord.Intents.default()
+        intents.message_content = True
         super().__init__(
             command_prefix=commands.when_mentioned,
-            intents=discord.Intents.default(),
+            intents=intents,
             allowed_mentions=discord.AllowedMentions.none(),
             # Sent on every (re)connect, so it survives reconnects without re-setting it.
             activity=discord.CustomActivity(name=config.bot_status) if config.bot_status else None,

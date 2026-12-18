@@ -48,6 +48,13 @@ class SkillFocus(commands.Cog):
         state[str(guild_id)] = entities
         await self.bot.db.set_state(STATE_KEY, state)
 
+    async def focus_skills(self, guild_id: int | None, discord_id: int) -> set[str]:
+        """All skill keys `discord_id` currently focuses on in this guild, across
+        their own entry and any linked character's — for other cogs (e.g.
+        NodeWatch's auto-tier) to follow without duplicating the focus board."""
+        entities = await self._entities(guild_id)
+        return {s for ent in entities.values() if ent.get("owner") == discord_id for s in ent.get("skills", [])}
+
     def _resolve_skill(self, value: str) -> str | None:
         v = _norm(value)
         if v in SKILL_EMOJI:
