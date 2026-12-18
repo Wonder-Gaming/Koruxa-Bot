@@ -15,6 +15,7 @@ from discord.ext import commands, tasks
 
 from .. import access
 from ..stock import _norm, build_rows_from_targets, demo_rows, resolve_item
+from ..wiki_cache import WikiCache
 
 log = logging.getLogger(__name__)
 
@@ -113,6 +114,9 @@ def build_stock_embed(rows, clan_name: str, is_demo: bool = False) -> discord.Em
 class Stock(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        # Read-only lookups against the shared wiki_items cache so any real game
+        # item can be targeted, even one the bank has never held (e.g. Worldtree Log).
+        self.wiki = WikiCache(bot.db)
 
     async def cog_load(self) -> None:
         self.refresh.start()
@@ -260,7 +264,19 @@ class Stock(commands.Cog):
     async def _bank_item_ac(self, interaction: discord.Interaction, current: str):
         catalog = self._catalog(await self._bank_data(interaction.guild_id))
         cur = _norm(current)
-        names = sorted({c["name"] for c in catalog if cur in _norm(c["name"])})
+        # Bank items first (what's actually in stock / has moved), then any other
+        # real game item from the wiki cache so never-banked items are targetable.
+        names: list[str] = sorted({c["name"] for c in catalog if cur in _norm(c["name"])})
+        seen = {_norm(n) for n in names}
+        if cur:
+            try:
+                for hit in await self.wiki.search(current, limit=25):
+                    name = str(hit.get("name") or "")
+                    if name and _norm(name) not in seen:
+                        seen.add(_norm(name))
+                        names.append(name)
+            except Exception as e:  # cache miss / empty cache must never break autocomplete
+                log.debug("stock autocomplete wiki lookup failed: %s", e)
         return [app_commands.Choice(name=n[:100], value=n[:100]) for n in names[:25]]
 
     async def _target_ac(self, interaction: discord.Interaction, current: str):
@@ -306,7 +322,23 @@ class Stock(commands.Cog):
             await interaction.followup.send(f"Several items match **{item}** — be more specific: {names}", ephemeral=True)
             return
         else:
-            item_key, name = "", item.strip()  # not in the bank right now; track by name
+            # Not in the bank now — resolve against the wiki item cache so a real
+            # game item (e.g. Worldtree Log) gets its canonical key and its live
+            # quantity matches once it's deposited, instead of a loose name.
+            wiki_hits: list[dict] = []
+            try:
+                wiki_hits = await self.wiki.search(item, limit=25)
+            except Exception as e:
+                log.debug("stock-set wiki lookup failed: %s", e)
+            wmatch, wcandidates = resolve_item(wiki_hits, item)
+            if wmatch:
+                item_key, name = str(wmatch.get("item_key") or ""), str(wmatch.get("name") or item)
+            elif len(wcandidates) > 1:
+                names = ", ".join(c.get("name") for c in wcandidates[:8])
+                await interaction.followup.send(f"Several items match **{item}** — be more specific: {names}", ephemeral=True)
+                return
+            else:
+                item_key, name = "", item.strip()  # unknown item; track by the typed name
 
         # characters omitted → follow the guild-wide count from /stock-members (so it
         # rescales when that changes); given explicitly → fixed for this item.
