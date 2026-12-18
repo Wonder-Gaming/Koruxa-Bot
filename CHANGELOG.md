@@ -2,6 +2,22 @@
 
 All notable changes to the Koruxa Discord Bot. Dates are UTC.
 
+## [1.16.0] - 2026-12-18
+
+### Added
+- **NodeWatch** — get personally @mentioned for node-event spawns (Thieving Surge, Monster Surge, Potent Brew, ...) crossposted from a followed channel, instead of the broad role ping everyone else gets.
+  - `/nodewatch-channel` (admins) picks the channel to watch.
+  - `/nodewatch-add` watches for a type, name or skill you type, with autocomplete from a wiki-crawled catalogue of every skill's targets and every monster, plus events actually seen live.
+  - `/nodewatch-tier` watches a whole skill at or above a level, instead of listing every higher-tier node by hand.
+  - `/nodewatch-auto` watches the highest node you can currently train in a skill, following your live character level automatically as you progress (needs `/link`).
+  - `/nodewatch-auto-focus` does the same across every skill you've set with `/focus`, so changing your focus list changes what you're watched for too.
+  - `/nodewatch-remove` and `/nodewatch-list` manage your watches. Matches from the same event are grouped into one ping, which self-deletes after an hour.
+- **`/request`** — open a tracked thread/post in the clan-bank channel for an item you need, showing current stock vs. the amount requested; closes with a button once collected.
+
+### Fixed
+- **`/stock-set`** and its autocomplete now also resolve against the wiki item cache, so an item the bank has never held yet can still be targeted ahead of time.
+- Live mastery-rate tracking (**`/masteryping live:True`**) now measures the rate over the API's own timestamp instead of wall-clock time — the API caches responses for about a minute, which was inflating the rate when polls landed close together.
+
 ## [1.15.0] - 2026-12-01
 
 ### Added
