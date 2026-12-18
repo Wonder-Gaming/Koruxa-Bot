@@ -18,6 +18,7 @@ SECTIONS = [
     ("Feed", "📈 Progress"),
     ("Clan", "🏰 Clan"),
     ("Contributions", "🏦 Bank contributions"),
+    ("BankRequests", "📋 Bank requests"),
     ("Stock", "📦 Bank stock"),
     ("Loans", "📒 Bank loans"),
     ("Potions", "🧪 Potion usage"),

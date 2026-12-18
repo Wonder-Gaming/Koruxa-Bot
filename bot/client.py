@@ -38,6 +38,7 @@ EXTENSIONS = [
     "bot.cogs.loans",    # experimental
     "bot.cogs.wiki",     # experimental
     "bot.cogs.contributions",  # experimental
+    "bot.cogs.bankrequests",  # experimental
     "bot.cogs.skillfocus",
     "bot.cogs.access",
     "bot.cogs.guides",
