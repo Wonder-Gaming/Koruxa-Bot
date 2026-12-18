@@ -83,6 +83,19 @@ def live_snapshot(rows: list[dict[str, Any]]) -> dict[str, float]:
             for m in rows if 0 < m.get("level", 0) < MAX_MASTERY_LEVEL}
 
 
+def gen_epoch(me: dict[str, Any]) -> float | None:
+    """Epoch seconds of the API's `generated_at` — the time the /me data actually represents. The API
+    caches /me (~60 s), so two polls can return the same data; measuring the live rate against this
+    instead of wall-clock keeps a cached read from distorting it."""
+    g = me.get("generated_at")
+    if not g:
+        return None
+    try:
+        return datetime.fromisoformat(str(g).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
 def find_row(mastery_rows: list[dict[str, Any]], skill: str, action: str) -> dict[str, Any] | None:
     return next((m for m in mastery_rows if m.get("skill") == skill and m.get("action_key") == action), None)
 
@@ -288,7 +301,7 @@ class SelfPing(commands.Cog):
 
         want_live = (prev or {}).get("live", False) if live is None else live
         if want_live and prev and prev.get("live") and prev.get("live_msg_id"):
-            for k in ("live", "live_msg_id", "live_xp", "live_ts", "live_key", "live_label"):
+            for k in ("live", "live_msg_id", "live_xp", "live_ts", "live_gen", "live_key", "live_label"):
                 if k in prev:
                     watch[k] = prev[k]
             watch["live"] = True
@@ -514,30 +527,44 @@ class SelfPing(commands.Cog):
         watch["live"] = False  # couldn't DM — don't pretend it's on
         return "\n⚠️ I couldn't open a live DM (your DMs look closed), so live tracking is off."
 
-    async def _update_live(self, discord_id: int, link, watch: dict, rows: list[dict], now: float) -> None:
-        """Detect the actively-trained mastery (biggest XP gain since last poll) and edit the live DM."""
+    async def _update_live(self, discord_id: int, link, watch: dict, rows: list[dict], now: float,
+                           gen: float | None) -> None:
+        """Detect the actively-trained mastery (biggest XP gain since last poll) and edit the live DM.
+
+        The rate is measured over the API's `generated_at` span (gen), not wall-clock, because /me is
+        cached (~60 s): wall-clock gaps don't match the real time the XP accrued over, which inflated it.
+        A stale read (gen hasn't advanced) carries no new info, so the tracker is left untouched."""
         known = {m["level"] + 1: m["xp_next_level"] for m in rows if m.get("xp_next_level")}
         cap_xp = threshold(MAX_MASTERY_LEVEL, known)
         snap = live_snapshot(rows)
-        prev, prev_ts = watch.get("live_xp") or {}, watch.get("live_ts")
+        prev = watch.get("live_xp") or {}
+        t_prev = watch.get("live_gen")
+        t_now = gen if gen is not None else now
+        if t_prev is not None and t_now <= t_prev:
+            return  # cached/stale read — no new data since last update
+        dt = (t_now - t_prev) if t_prev is not None else None  # None on the very first (baseline) poll
 
         active, rate = None, 0.0
         if watch.get("mode") == "single":
             active = f"{watch['skill']}:{watch['action']}"
-            if prev_ts and now > prev_ts and active in prev and active in snap:
-                rate = max(snap[active] - prev[active], 0) / (now - prev_ts)
-        elif prev_ts and now > prev_ts:
+            if dt and active in prev and active in snap:
+                rate = max(snap[active] - prev[active], 0) / dt
+        elif dt:
             best = 0.0
             for key, xp in snap.items():
                 delta = xp - prev.get(key, xp)
                 if delta > best:
-                    best, active, rate = delta, key, delta / (now - prev_ts)
-        if active is None:
+                    best, active, rate = delta, key, delta / dt
+        first = dt is None
+        if active is None and not first:
             active = watch.get("live_key")  # nothing gained this tick: keep showing the last one, paused
             rate = 0.0
 
-        watch["live_xp"], watch["live_ts"] = snap, now
-        if active is None or active not in snap:
+        watch["live_xp"], watch["live_gen"], watch["live_ts"] = snap, t_now, now
+        if first:
+            content = (f"📊 **Live mastery progress — {link.username}**\n"
+                       "Measuring your rate… this fills in on the next check (within a few minutes).")
+        elif active is None or active not in snap:
             content = (f"📊 **Live mastery progress — {link.username}**\n"
                        "No mastery is gaining XP right now. Start training and it'll show up here.")
         else:
@@ -666,7 +693,7 @@ class SelfPing(commands.Cog):
                     watches.pop(character_id_s, None); changed = True
                     continue
                 if watch.get("live"):
-                    await self._update_live(discord_id, link, watch, rows, now)
+                    await self._update_live(discord_id, link, watch, rows, now, gen_epoch(me))
                 # Adaptive cadence: speed up once a mastery is estimated to be within FAST_WINDOW of 500.
                 eta, snapshot = estimate_eta(rows, watch.get("eta_xp"), watch.get("eta_ts"), now)
                 watch["eta_xp"], watch["eta_ts"] = snapshot, now
