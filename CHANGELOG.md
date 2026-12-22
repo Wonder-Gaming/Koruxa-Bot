@@ -2,6 +2,12 @@
 
 All notable changes to the Koruxa Discord Bot. Dates are UTC.
 
+## [1.17.0] - 2026-12-20
+
+### Added
+- **`/stock-set-batch`** — set several stock targets in one command instead of one `/stock-set` per item. One line per item: `item:<name> target:<amount> [characters:<n>] [category:<name>]`.
+- **Stock categories** — group stock targets under a named category (e.g. "Daily Firestoking", "Institute Preparations"). Forum-channel stock boards now post one thread per category instead of one per item. Items left uncategorized fall under "General".
+
 ## [1.16.0] - 2026-12-18
 
 ### Added

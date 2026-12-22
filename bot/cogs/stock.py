@@ -2,12 +2,18 @@
 
 Officers set targets with /stock-set; /stock compares them to live bank
 quantities. Registers ONLY in DEMO_GUILD_ID. Targets live in bot_state
-"stock_targets" as {guild_id: [{item_key, name, target}]}.
+"stock_targets" as {guild_id: [{item_key, name, target, category}]}.
+
+Each target belongs to a category (default DEFAULT_CATEGORY, e.g. "Daily
+Firestoking", "Institute Prep", ...), set via /stock-set's or
+/stock-set-batch's category:. In a forum-channel board, each category gets
+its own thread listing all its items' status, instead of one thread per item.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 
 import discord
 from discord import app_commands
@@ -22,67 +28,24 @@ log = logging.getLogger(__name__)
 BANK_LIMIT = 2000  # share the cached clan-bank response with potions/loans
 STATE_KEY = "stock_targets"
 MEMBERS_KEY = "stock_members"  # {guild: count} — default character count for per-character targets
-BOARD_KEY = "stock_board"  # {guild: {channel_id, message_id?, posts: {target_key: {thread_id, message_id}}}}
+BOARD_KEY = "stock_board"  # {guild: {channel_id, message_id?, posts: {category_key: {thread_id, message_id}}}}
+MAX_BATCH_LINES = 25
+DEFAULT_CATEGORY = "General"
+
+# /stock-set-batch lines, same keyword syntax /stock-set itself uses (an optional
+# leading "/stock-set" lets people paste whole command lines straight off a
+# previous reply or message, as-is).
+_BATCH_PREFIX = re.compile(r"^/?stock-set\s+", re.IGNORECASE)
+_BATCH_LINE = re.compile(
+    r"item\s*:\s*(?P<item>.+?)\s+target\s*:\s*(?P<target>[\d,]+)"
+    r"(?:\s+characters\s*:\s*(?P<characters>[\d,]+))?"
+    r"(?:\s+category\s*:\s*(?P<category>.+?))?\s*$",
+    re.IGNORECASE,
+)
 
 
 def _n(value: int) -> str:
     return f"{int(value):,}"
-
-
-def _status_colour(emoji: str) -> discord.Colour:
-    return {"🔴": discord.Colour.red(), "🟡": discord.Colour.gold()}.get(emoji, discord.Colour.green())
-
-
-def stock_title(r) -> str:
-    emoji, label = r.status
-    capped = min(100.0, max(0.0, r.percent))
-    tgt = f"{_n(r.target)} ({r.breakdown})" if r.breakdown else _n(r.target)
-    return f"{emoji} {r.name} — {_n(r.current)}/{tgt} ({capped:.0f}%) · {label}"[:100]
-
-
-def item_movements(log: list[dict], item_key: str, name: str, limit: int = 10):
-    """Recent donors (deposits) and takers (withdrawals/gifts) of one item, newest first."""
-    key, nm = _norm(item_key), _norm(name)
-    donors, takers = [], []
-    for e in sorted(log or [], key=lambda x: (str(x.get("at") or ""), x.get("id") or 0), reverse=True):
-        ek, en = _norm(e.get("item_key")), _norm(e.get("name"))
-        if not ((key and ek == key) or (not key and nm and en == nm)):
-            continue
-        who = discord.utils.escape_markdown(str(e.get("character") or "?"))
-        try:
-            qty = int(e.get("quantity") or 0)
-        except (TypeError, ValueError):
-            qty = 0
-        action = str(e.get("action", "")).lower()
-        if action == "deposit" and len(donors) < limit:
-            donors.append(f"{who} · {_n(qty)}")
-        elif action in ("withdraw", "give") and len(takers) < limit:
-            takers.append(f"{who} · {_n(qty)}")
-        if len(donors) >= limit and len(takers) >= limit:
-            break
-    return donors, takers
-
-
-def item_embed(r, clan_name: str, donors=None, takers=None) -> discord.Embed:
-    """A single item's live status + recent movers, for one forum post."""
-    emoji, label = r.status
-    capped = min(100.0, max(0.0, r.percent))
-    lines = [f"**{_n(r.current)} / {_n(r.target)}** ({capped:.0f}%) — {label}"]
-    if r.breakdown:
-        lines.append(f"Target = **{r.breakdown}**")
-    if r.needed > 0:
-        lines.append(f"Need **{_n(r.needed)} more**")
-    elif r.over > 0:
-        lines.append(f"✅ **{_n(r.over)} over** target")
-    else:
-        lines.append("✅ Target met")
-    embed = discord.Embed(title=f"{emoji} {r.name}", description="\n".join(lines), colour=_status_colour(emoji))
-    if donors:
-        embed.add_field(name="📥 Recent donors", value="\n".join(donors)[:1024], inline=True)
-    if takers:
-        embed.add_field(name="📤 Recent takers", value="\n".join(takers)[:1024], inline=True)
-    embed.set_footer(text=f"{clan_name} · updates ~every 10 min")
-    return embed
 
 
 def _row_field(r) -> dict:
@@ -108,6 +71,17 @@ def build_stock_embed(rows, clan_name: str, is_demo: bool = False) -> discord.Em
         embed.add_field(**_row_field(r))
     if is_demo:
         embed.set_footer(text="Demo data — link a clan with /link-clan for live figures")
+    return embed
+
+
+def category_embed(category: str, rows, clan_name: str) -> discord.Embed:
+    """A category's items in one forum post, replacing the old one-thread-per-item layout."""
+    embed = discord.Embed(title=f"📁 {category}", colour=discord.Colour.blurple())
+    if not rows:
+        embed.description = "No stock targets in this category right now."
+    for r in rows[:20]:
+        embed.add_field(**_row_field(r))
+    embed.set_footer(text=f"{clan_name} · updates ~every 10 min")
     return embed
 
 
@@ -143,8 +117,7 @@ class Stock(commands.Cog):
         targets = await self._targets(guild_id)
         data = await self._bank_data(guild_id)
         rows = build_rows_from_targets(targets, data.get("items") or [])
-        log = data.get("log") or []
-        key_of = {_norm(t.get("name")): str(t.get("item_key") or "") for t in targets}
+        cat_of = {_norm(t.get("name")): str(t.get("category") or DEFAULT_CATEGORY) for t in targets}
         clan = self.bot.clan_tag(guild_id) or "Your clan"  # type: ignore[attr-defined]
         state = await self.bot.db.get_state(BOARD_KEY) or {}
         gstate = state.setdefault(str(guild_id), {})
@@ -152,14 +125,16 @@ class Stock(commands.Cog):
 
         if isinstance(channel, discord.ForumChannel):
             posts = gstate.setdefault("posts", {})
-            seen = set()
+            by_category: dict[str, list] = {}
             for r in rows:
-                tkey = _norm(r.name)
-                seen.add(tkey)
-                title = stock_title(r)
-                donors, takers = item_movements(log, key_of.get(tkey, ""), r.name)
-                embed = item_embed(r, clan, donors, takers)
-                info = posts.get(tkey)
+                by_category.setdefault(cat_of.get(_norm(r.name), DEFAULT_CATEGORY), []).append(r)
+            seen = set()
+            for category, cat_rows in by_category.items():
+                ckey = _norm(category)
+                seen.add(ckey)
+                title = f"📁 {category}"[:100]
+                embed = category_embed(category, cat_rows, clan)
+                info = posts.get(ckey)
                 thread = await self._fetch(info["thread_id"]) if info else None
                 if isinstance(thread, discord.Thread):
                     if thread.archived:
@@ -167,15 +142,13 @@ class Stock(commands.Cog):
                     try:
                         msg = await thread.fetch_message(info["message_id"])
                         await msg.edit(embed=embed)
-                        if thread.name != title:
-                            await thread.edit(name=title)
                         continue
                     except discord.HTTPException:
                         pass
                 created = await channel.create_thread(name=title, embed=embed)
-                posts[tkey] = {"thread_id": created.thread.id, "message_id": created.message.id}
-            for tkey in [k for k in posts if k not in seen]:  # targets that were removed
-                info = posts.pop(tkey)
+                posts[ckey] = {"thread_id": created.thread.id, "message_id": created.message.id}
+            for ckey in [k for k in posts if k not in seen]:  # categories with no targets left
+                info = posts.pop(ckey)
                 thread = await self._fetch(info["thread_id"])
                 if isinstance(thread, discord.Thread):
                     try:
@@ -285,6 +258,13 @@ class Stock(commands.Cog):
         names = [t.get("name") for t in targets if cur in _norm(t.get("name"))]
         return [app_commands.Choice(name=n[:100], value=n[:100]) for n in names[:25]]
 
+    async def _category_ac(self, interaction: discord.Interaction, current: str):
+        targets = await self._targets(interaction.guild_id)
+        cur = _norm(current)
+        cats = sorted({t.get("category") or DEFAULT_CATEGORY for t in targets}, key=_norm)
+        names = [c for c in cats if cur in _norm(c)]
+        return [app_commands.Choice(name=n[:100], value=n[:100]) for n in names[:25]]
+
     # ---- commands ----
     @app_commands.command(name="stock", description="Clan bank stock-target board")
     async def stock(self, interaction: discord.Interaction) -> None:
@@ -299,28 +279,22 @@ class Stock(commands.Cog):
         rows = build_rows_from_targets(targets, items)
         await interaction.followup.send(embed=build_stock_embed(rows, clan))
 
-    @app_commands.command(name="stock-set", description="Set a clan bank stock target (admins)")
-    @app_commands.describe(
-        item="Bank item name",
-        target="Quantity to keep stocked (per character when 'characters' is set)",
-        characters="Multiply the target by this many characters (default: /stock-members count, else 1)",
-    )
-    @app_commands.autocomplete(item=_bank_item_ac)
-    async def stock_set(self, interaction: discord.Interaction, item: str,
-                        target: app_commands.Range[int, 1, 2_000_000_000],
-                        characters: app_commands.Range[int, 1, 100_000] | None = None) -> None:
-        if not await access.can_use(self.bot, interaction, "bank"):
-            await access.deny(interaction, "bank")
-            return
-        await interaction.response.defer(ephemeral=True)
-        catalog = self._catalog(await self._bank_data(interaction.guild_id))
+    async def _resolve_and_set(self, guild_id: int | None, item: str, target: int,
+                               characters: int | None, category: str | None = None) -> tuple[bool, str]:
+        """Resolves `item` (bank catalog, then wiki cache, then the typed name as a
+        last resort) and stores its stock target. Shared by /stock-set and
+        /stock-set-batch. Returns (ok, message) — the message is a ready-to-send
+        success detail, or an error to surface for just that one item.
+
+        category omitted → keeps the item's current category if it already had
+        one, else DEFAULT_CATEGORY; given explicitly → moves it there."""
+        catalog = self._catalog(await self._bank_data(guild_id))
         match, candidates = resolve_item(catalog, item)
         if match:
             item_key, name = str(match.get("item_key") or ""), str(match.get("name") or item)
         elif len(candidates) > 1:
             names = ", ".join(c.get("name") for c in candidates[:8])
-            await interaction.followup.send(f"Several items match **{item}** — be more specific: {names}", ephemeral=True)
-            return
+            return False, f"Several items match **{item}** — be more specific: {names}"
         else:
             # Not in the bank now — resolve against the wiki item cache so a real
             # game item (e.g. Worldtree Log) gets its canonical key and its live
@@ -335,31 +309,103 @@ class Stock(commands.Cog):
                 item_key, name = str(wmatch.get("item_key") or ""), str(wmatch.get("name") or item)
             elif len(wcandidates) > 1:
                 names = ", ".join(c.get("name") for c in wcandidates[:8])
-                await interaction.followup.send(f"Several items match **{item}** — be more specific: {names}", ephemeral=True)
-                return
+                return False, f"Several items match **{item}** — be more specific: {names}"
             else:
                 item_key, name = "", item.strip()  # unknown item; track by the typed name
 
         # characters omitted → follow the guild-wide count from /stock-members (so it
         # rescales when that changes); given explicitly → fixed for this item.
         follow = characters is None
-        count = await self._members(interaction.guild_id) if follow else int(characters)
+        count = await self._members(guild_id) if follow else int(characters)
         per = int(target)
         effective = per * count
 
-        targets = [t for t in await self._targets(interaction.guild_id)
+        existing_targets = await self._targets(guild_id)
+        prior = next((t for t in existing_targets
+                      if (item_key and _norm(t.get("item_key")) == _norm(item_key))
+                      or (not item_key and _norm(t.get("name")) == _norm(name))), None)
+        cat = (category or "").strip() or (prior.get("category") if prior else "") or DEFAULT_CATEGORY
+
+        targets = [t for t in existing_targets
                    if not ((item_key and _norm(t.get("item_key")) == _norm(item_key))
                            or (not item_key and _norm(t.get("name")) == _norm(name)))]
         targets.append({"item_key": item_key, "name": name, "target": effective,
-                        "per_character": per, "characters": count, "follow_members": follow})
-        await self._save_targets(interaction.guild_id, targets)
-        await self._refresh_board(interaction.guild_id)
+                        "per_character": per, "characters": count, "follow_members": follow,
+                        "category": cat})
+        await self._save_targets(guild_id, targets)
         if count > 1:
             suffix = " (follows /stock-members)" if follow else ""
             detail = f"**{_n(per)} × {_n(count)} = {_n(effective)}**{suffix}"
         else:
             detail = f"**{_n(effective)}**"
-        await interaction.followup.send(f"📦 Target set: **{name}** → keep {detail} stocked.", ephemeral=True)
+        return True, f"Target set: **{name}** ({cat}) → keep {detail} stocked."
+
+    @app_commands.command(name="stock-set", description="Set a clan bank stock target (admins)")
+    @app_commands.describe(
+        item="Bank item name",
+        target="Quantity to keep stocked (per character when 'characters' is set)",
+        characters="Multiply the target by this many characters (default: /stock-members count, else 1)",
+        category="Group under this category (default: its current one, else General)",
+    )
+    @app_commands.autocomplete(item=_bank_item_ac, category=_category_ac)
+    async def stock_set(self, interaction: discord.Interaction, item: str,
+                        target: app_commands.Range[int, 1, 2_000_000_000],
+                        characters: app_commands.Range[int, 1, 100_000] | None = None,
+                        category: str | None = None) -> None:
+        if not await access.can_use(self.bot, interaction, "bank"):
+            await access.deny(interaction, "bank")
+            return
+        await interaction.response.defer(ephemeral=True)
+        ok, message = await self._resolve_and_set(interaction.guild_id, item, int(target),
+                                                  int(characters) if characters is not None else None, category)
+        if ok:
+            await self._refresh_board(interaction.guild_id)
+        await interaction.followup.send(f"📦 {message}", ephemeral=True)
+
+    @app_commands.command(name="stock-set-batch",
+                          description="Set several clan bank stock targets at once, one per line (admins)")
+    @app_commands.describe(lines="One per line: item:<name> target:<amount> [characters:<n>] [category:<name>]")
+    async def stock_set_batch(self, interaction: discord.Interaction, lines: str) -> None:
+        if not await access.can_use(self.bot, interaction, "bank"):
+            await access.deny(interaction, "bank")
+            return
+        await interaction.response.defer(ephemeral=True)
+        raw_lines = [ln.strip() for ln in lines.splitlines() if ln.strip()]
+        if not raw_lines:
+            await interaction.followup.send("Paste one target per line, e.g. `item:Aetherite Rune target:200000 "
+                                            "characters:15 category:Institute`.", ephemeral=True)
+            return
+        if len(raw_lines) > MAX_BATCH_LINES:
+            await interaction.followup.send(
+                f"That's {len(raw_lines)} lines — split it into batches of {MAX_BATCH_LINES} or fewer.",
+                ephemeral=True)
+            return
+        results: list[str] = []
+        changed = False
+        for raw in raw_lines:
+            line = _BATCH_PREFIX.sub("", raw)
+            m = _BATCH_LINE.match(line)
+            if not m:
+                results.append(f"❓ Couldn't parse `{raw[:80]}` — expected `item:<name> target:<amount> "
+                               "[characters:<n>] [category:<name>]`")
+                continue
+            target = int(m["target"].replace(",", ""))
+            characters = int(m["characters"].replace(",", "")) if m["characters"] else None
+            category = m["category"].strip() if m["category"] else None
+            if not (1 <= target <= 2_000_000_000):
+                results.append(f"❓ Target out of range (1–2,000,000,000): `{raw[:80]}`")
+                continue
+            if characters is not None and not (1 <= characters <= 100_000):
+                results.append(f"❓ Characters out of range (1–100,000): `{raw[:80]}`")
+                continue
+            ok, message = await self._resolve_and_set(interaction.guild_id, m["item"].strip(), target,
+                                                       characters, category)
+            results.append(("✅ " if ok else "⚠️ ") + message)
+            changed = changed or ok
+        if changed:
+            await self._refresh_board(interaction.guild_id)
+        body = "\n".join(results)[:1900]
+        await interaction.followup.send(f"📦 Batch stock-set — {len(raw_lines)} line(s):\n{body}", ephemeral=True)
 
     @app_commands.command(name="stock-members",
                           description="Set how many characters per-character stock targets scale for (admins)")
