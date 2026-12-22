@@ -6,7 +6,7 @@ from .fmt import title
 
 # (group label, group emoji, skill keys in sidebar order)
 SKILL_GROUPS = [
-    ("Gathering", "🌿", ["woodcutting", "mining", "fishing", "farming", "thieving"]),
+    ("Gathering", "🌿", ["woodcutting", "mining", "fishing", "farming", "thieving", "surveying"]),
     ("Artisan", "🔨", [
         "cooking", "fletching", "crafting", "jewelery", "herblore", "smithing",
         "firemaking", "alchemy", "arcana", "construction", "tinkering",
@@ -23,6 +23,7 @@ SKILL_EMOJI = {
     "fishing": "🎣",
     "farming": "🌱",
     "thieving": "🔑",
+    "surveying": "🏺",
     "cooking": "🍳",
     "fletching": "🏹",
     "crafting": "🪄",
